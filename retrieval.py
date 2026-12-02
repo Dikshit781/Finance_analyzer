@@ -1,57 +1,136 @@
+import json
 import os
 import re
-from datetime import datetime
+from collections import deque
+from functools import lru_cache
+from pathlib import Path
 
 from dotenv import load_dotenv
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
-from langchain_classic.memory import ConversationBufferMemory
 
-
-# --------------------------------------------------
-# Environment
-# --------------------------------------------------
 
 load_dotenv()
 
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL")
 CHROMA_FOLDER = os.getenv("CHROMA_FOLDER", "db/chroma")
 EMBEDDING_MODEL = os.getenv(
     "EMBEDDING_MODEL",
-    "sentence-transformers/all-MiniLM-L6-v2"
+    "sentence-transformers/all-MiniLM-L6-v2",
 )
+FMP_FOLDER = os.getenv("FMP_FOLDER", "data/fmp")
 
-
-# --------------------------------------------------
-# LLM
-# --------------------------------------------------
+# Number of past question/answer pairs kept for follow-up questions.
+MAX_HISTORY_TURNS = 6
 
 llm = ChatOllama(
     model=OLLAMA_MODEL,
-    temperature=0.2
+    temperature=0.2,
+    num_ctx=8192   # default is small; financial records are long and get cut off
 )
 
-
 # --------------------------------------------------
-# Conversation Memory
-# --------------------------------------------------
-
-memory = ConversationBufferMemory(
-    memory_key="chat_history",
-    input_key="question",
-    output_key="answer",
-    return_messages=False
-)
-
-
-# --------------------------------------------------
-# Load Vectorstore
+# Conversation memory (simple, bounded, no deprecated classes)
 # --------------------------------------------------
 
+history = deque(maxlen=MAX_HISTORY_TURNS)
+
+
+def get_chat_history():
+    """Return previous conversation as plain text."""
+
+    return "\n".join(
+        f"User: {question}\nAssistant: {answer}"
+        for question, answer in history
+    )
+
+
+# --------------------------------------------------
+# Company detection
+# --------------------------------------------------
+
+STOP_WORDS = {"the", "a", "an", "of", "and", "group", "holdings", "global"}
+
+
+def build_company_aliases(fmp_folder=FMP_FOLDER):
+    """
+    Build a lookup like {"apple": "AAPL", "apple inc.": "AAPL", "aapl": "AAPL"}
+    from every data/fmp/<TICKER>/profile.json file.
+    """
+
+    aliases = {}
+
+    for profile in Path(fmp_folder).glob("*/profile.json"):
+
+        ticker = profile.parent.name
+        aliases[ticker.lower()] = ticker
+
+        try:
+            data = json.loads(profile.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+
+        record = data[0] if isinstance(data, list) and data else data
+
+        if not isinstance(record, dict):
+            continue
+
+        name = record.get("companyName", "")
+
+        if name:
+            aliases[name.lower()] = ticker
+
+            first_word = name.split()[0].lower().strip(".,")
+
+            if first_word not in STOP_WORDS:
+                aliases[first_word] = ticker   # "apple" -> AAPL
+
+    return aliases
+
+
+ALIASES = build_company_aliases()
+
+# Manual aliases for names that don't match the profile's company name
+ALIASES["alphatech"] = "ALPH"    # uploaded file, no profile.json
+ALIASES["google"] = "GOOGL"      # profile says "Alphabet Inc."
+
+
+def detect_company(question):
+    """
+    Return the ticker mentioned in the question, or None.
+    Matches possessives and plurals too ("google's", "googles").
+    """
+
+    q = question.lower()
+
+    # Longest aliases first so "apple inc." wins over "apple".
+    for alias in sorted(ALIASES, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(alias)}(?:'s|s)?\b", q):
+            return ALIASES[alias]
+
+    return None
+
+
+YEAR_PATTERN = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def detect_year(question):
+    """Return a year like "2024" if the question mentions one, else None."""
+
+    match = YEAR_PATTERN.search(question)
+    return match.group(1) if match else None
+
+
+# --------------------------------------------------
+# Load vectorstore from ChromaDB (loaded once, reused)
+# --------------------------------------------------
+
+@lru_cache(maxsize=1)
 def load_vectorstore():
     """
     Load the existing Chroma vector database.
+    The embedding model is loaded only once.
     """
 
     embedding_model = HuggingFaceEmbeddings(
@@ -62,7 +141,7 @@ def load_vectorstore():
     )
 
     vectorstore = Chroma(
-        persist_directory=CHROMA_FOLDER,
+        persist_directory=str(CHROMA_FOLDER),
         embedding_function=embedding_model
     )
 
@@ -70,595 +149,107 @@ def load_vectorstore():
 
 
 # --------------------------------------------------
-# Detect Company
+# Retrieve chunks from ChromaDB
 # --------------------------------------------------
 
-def detect_company(query):
+def retrieve_chunks(query, k=5, company=None, year=None):
     """
-    Detect a supported company symbol from the query.
-    """
+    Retrieve the most relevant chunks for a user query.
 
-    query_lower = query.lower()
+    Args:
+        query: Search text.
+        k: Number of chunks to retrieve.
+        company: Ticker to restrict the search to (optional).
+        year: Fiscal year such as "2024" to restrict the search to (optional).
 
-    company_map = {
-        "apple": "AAPL",
-        "apples": "AAPL",
-        "aapl": "AAPL",
-
-        "amazon": "AMZN",
-        "amzn": "AMZN",
-
-        "google": "GOOGL",
-        "alphabet": "GOOGL",
-        "googl": "GOOGL",
-
-        "microsoft": "MSFT",
-        "msft": "MSFT",
-
-        "meta": "META",
-        "facebook": "META",
-
-        "nvidia": "NVDA",
-        "nvda": "NVDA",
-
-        "tesla": "TSLA",
-        "tsla": "TSLA",
-
-        "walmart": "WMT",
-        "wmt": "WMT"
-    }
-
-    for name, symbol in company_map.items():
-        if name in query_lower:
-            return symbol
-
-    return None
-
-
-# --------------------------------------------------
-# Detect Document Type
-# --------------------------------------------------
-
-def detect_document_type(query):
-    """
-    Detect which financial document type is relevant.
-    """
-
-    query_lower = query.lower()
-
-    growth_keywords = [
-        "growth",
-        "revenue growth",
-        "income growth",
-        "profit growth",
-        "eps growth"
-    ]
-
-    cash_flow_keywords = [
-        "cash flow",
-        "operating cash flow",
-        "free cash flow",
-        "capital expenditure",
-        "capex"
-    ]
-
-    income_keywords = [
-        "revenue",
-        "sales",
-        "net income",
-        "gross profit",
-        "operating income",
-        "operating profit",
-        "ebit",
-        "ebitda",
-        "eps",
-        "earnings"
-    ]
-
-    balance_keywords = [
-        "asset",
-        "assets",
-        "liability",
-        "liabilities",
-        "equity",
-        "debt",
-        "inventory",
-        "receivable",
-        "receivables",
-        "payable",
-        "payables"
-    ]
-
-    ratio_keywords = [
-        "ratio",
-        "margin",
-        "roe",
-        "roa",
-        "return on equity",
-        "return on assets",
-        "price to earnings",
-        "p/e"
-    ]
-
-    if any(keyword in query_lower for keyword in growth_keywords):
-        return "growth"
-
-    if any(keyword in query_lower for keyword in cash_flow_keywords):
-        return "cash_flow"
-
-    if any(keyword in query_lower for keyword in income_keywords):
-        return "income_statement"
-
-    if any(keyword in query_lower for keyword in balance_keywords):
-        return "balance_sheet"
-
-    if any(keyword in query_lower for keyword in ratio_keywords):
-        return "ratios"
-
-    return None
-
-
-# --------------------------------------------------
-# Detect Explicit / Relative Year
-# --------------------------------------------------
-
-def detect_requested_year(query):
-    """
-    Resolve year expressions deterministically.
-
-    Examples:
-    - "in 2024" -> 2024
-    - "previous year" -> current year - 1
-    - "last year" -> current year - 1
-
-    Latest-year wording is handled separately from DB metadata.
-    """
-
-    query_lower = query.lower()
-
-    explicit_year = re.search(
-        r"\b(?:19|20)\d{2}\b",
-        query
-    )
-
-    if explicit_year:
-        return explicit_year.group(0)
-
-    previous_terms = [
-        "previous year",
-        "previous financial year",
-        "previous fiscal year",
-        "last year"
-    ]
-
-    if any(term in query_lower for term in previous_terms):
-        return str(datetime.now().year - 1)
-
-    return None
-
-
-# --------------------------------------------------
-# Get Available Fiscal Years
-# --------------------------------------------------
-
-def get_available_fiscal_years(
-    vectorstore,
-    company,
-    document_type=None
-):
-    """
-    Get available fiscal years for a company/document type.
-    """
-
-    if not company:
-        return []
-
-    filters = [
-        {
-            "company": company
-        }
-    ]
-
-    if document_type:
-        filters.append(
-            {
-                "document_type": document_type
-            }
-        )
-
-    if len(filters) > 1:
-        metadata_filter = {
-            "$and": filters
-        }
-    else:
-        metadata_filter = filters[0]
-
-    records = vectorstore.similarity_search(
-        query=f"{company} annual fiscal year",
-        k=100,
-        filter=metadata_filter
-    )
-
-    years = set()
-
-    for record in records:
-        value = record.metadata.get("fiscal_year")
-
-        if value is None:
-            continue
-
-        value = str(value).strip()
-
-        if value.isdigit():
-            years.add(int(value))
-
-    return sorted(
-        years,
-        reverse=True
-    )
-
-
-# --------------------------------------------------
-# Resolve Latest Year
-# --------------------------------------------------
-
-def resolve_latest_year(
-    query,
-    vectorstore,
-    company,
-    document_type
-):
-    """
-    Resolve latest/most recent year from DB metadata.
-    """
-
-    query_lower = query.lower()
-
-    latest_terms = [
-        "latest",
-        "latest year",
-        "latest financial year",
-        "latest fiscal year",
-        "most recent",
-        "most recent year",
-        "most recent financial year",
-        "most recent fiscal year"
-    ]
-
-    if not any(term in query_lower for term in latest_terms):
-        return None
-
-    years = get_available_fiscal_years(
-        vectorstore=vectorstore,
-        company=company,
-        document_type=document_type
-    )
-
-    if not years:
-        return None
-
-    return str(years[0])
-
-
-# --------------------------------------------------
-# Retrieve Financial Records
-# --------------------------------------------------
-
-def retrieve_chunks(query, k=8):
-    """
-    Retrieve relevant financial records using metadata filters.
+    Returns:
+        List of relevant LangChain Document objects.
     """
 
     vectorstore = load_vectorstore()
 
-    company = detect_company(query)
-    document_type = detect_document_type(query)
-
-    requested_year = detect_requested_year(query)
-
-    if requested_year is None:
-        requested_year = resolve_latest_year(
-            query=query,
-            vectorstore=vectorstore,
-            company=company,
-            document_type=document_type
-        )
-
-    filters = []
+    conditions = []
 
     if company:
-        filters.append(
-            {
-                "company": company
-            }
-        )
+        conditions.append({"company": company})
 
-    if document_type:
-        filters.append(
-            {
-                "document_type": document_type
-            }
-        )
+    if year:
+        conditions.append({"fiscal_year": year})
 
-    if requested_year:
-        filters.append(
-            {
-                "fiscal_year": requested_year
-            }
-        )
-
-    if len(filters) > 1:
-
-        metadata_filter = {
-            "$and": filters
-        }
-
-        results = vectorstore.similarity_search(
-            query=query,
-            k=k,
-            filter=metadata_filter
-        )
-
-    elif len(filters) == 1:
-
-        results = vectorstore.similarity_search(
-            query=query,
-            k=k,
-            filter=filters[0]
-        )
-
+    if not conditions:
+        search_filter = None
+    elif len(conditions) == 1:
+        search_filter = conditions[0]
     else:
+        search_filter = {"$and": conditions}
 
-        results = vectorstore.similarity_search(
-            query=query,
-            k=k
-        )
+    return vectorstore.similarity_search(
+        query=query,
+        k=k,
+        filter=search_filter
+    )
 
-    return results, {
-        "company": company,
-        "document_type": document_type,
-        "requested_year": requested_year
-    }
-
-
-# --------------------------------------------------
-# Build Context
-# --------------------------------------------------
 
 def build_context(chunks):
     """
-    Combine retrieved financial records into one context string.
+    Combine retrieved chunks into one context string.
+    No chunk labels, so the model never mentions them.
     """
 
-    context_parts = []
-
-    for index, chunk in enumerate(chunks, start=1):
-
-        context_parts.append(
-            f"""
-Financial Record {index}
-
-{chunk.page_content}
-"""
-        )
-
-    return "\n".join(context_parts)
-
-
-def extract_direct_financial_answer(
-    question,
-    chunks,
-    resolved_company=None,
-    resolved_year=None
-):
-    """
-    Extract exact structured financial values directly
-    from retrieved financial records.
-
-    Returns None when the question is not a supported
-    direct metric query.
-    """
-
-    query_lower = question.lower()
-
-    metric_map = {
-        "revenue": "Revenue",
-        "sales": "Revenue",
-
-        "net income": "Net Income",
-        "gross profit": "Gross Profit",
-
-        "operating income": "Operating Income",
-        "operating profit": "Operating Income",
-
-        "ebitda": "Ebitda",
-        "ebit": "Ebit",
-
-        "eps": "Eps",
-
-        "total assets": "Total Assets",
-        "assets": "Total Assets",
-
-        "total liabilities": "Total Liabilities",
-        "liabilities": "Total Liabilities",
-
-        "total debt": "Total Debt",
-        "debt": "Total Debt",
-
-        "inventory": "Inventory",
-
-        "free cash flow": "Free Cash Flow",
-        "operating cash flow": "Operating Cash Flow"
-    }
-
-    selected_metric = None
-    selected_label = None
-
-    # Longer phrases should win before shorter ones
-    sorted_metrics = sorted(
-        metric_map.items(),
-        key=lambda item: len(item[0]),
-        reverse=True
-    )
-
-    for user_term, record_label in sorted_metrics:
-
-        if user_term in query_lower:
-
-            selected_metric = user_term
-            selected_label = record_label
-
-            break
-
-    if not selected_label:
-        return None
-
-    for chunk in chunks:
-
-        lines = chunk.page_content.splitlines()
-
-        for line in lines:
-
-            if ":" not in line:
-                continue
-
-            key, value = line.split(":", 1)
-
-            key = key.strip()
-            value = value.strip()
-
-            if key.lower() != selected_label.lower():
-                continue
-
-            try:
-                numeric_value = float(value)
-            except ValueError:
-                return None
-
-            # ------------------------------------------
-            # Format value
-            # ------------------------------------------
-
-            if selected_label.lower() == "eps":
-
-                formatted_value = f"${numeric_value:,.2f}"
-
-            elif abs(numeric_value) >= 1_000_000_000:
-
-                formatted_value = (
-                    f"${numeric_value / 1_000_000_000:,.3f} billion"
-                )
-
-            elif abs(numeric_value) >= 1_000_000:
-
-                formatted_value = (
-                    f"${numeric_value / 1_000_000:,.3f} million"
-                )
-
-            else:
-
-                formatted_value = (
-                    f"${numeric_value:,.2f}"
-                )
-
-            company_text = (
-                resolved_company
-                if resolved_company
-                else "The company"
-            )
-
-            year_text = (
-                f" for fiscal year {resolved_year}"
-                if resolved_year
-                else ""
-            )
-
-            readable_metric = (
-                selected_label
-                .replace("Ebitda", "EBITDA")
-                .replace("Ebit", "EBIT")
-                .replace("Eps", "EPS")
-            )
-
-            return (
-                f"{company_text}'s {readable_metric}"
-                f"{year_text} was {formatted_value}."
-            )
-
-    return None
+    return "\n\n---\n\n".join(chunk.page_content for chunk in chunks)
 
 
 # --------------------------------------------------
-# Generate Answer
+# Generate answer using Ollama
 # --------------------------------------------------
 
-def generate_answer(
-    question,
-    context,
-    resolved_company=None,
-    resolved_document_type=None,
-    resolved_year=None
-):
+def generate_answer(question, context, company=None, year=None):
     """
-    Generate the answer using only retrieved financial context.
+    Generate an answer using retrieved financial context
+    and previous conversation history.
     """
 
-    memory_data = memory.load_memory_variables({})
+    chat_history = get_chat_history()
 
-    chat_history = memory_data.get(
-        "chat_history",
-        ""
-    )
-
-    current_year = datetime.now().year
-    previous_year = current_year - 1
+    scope = "all companies in the context"
+    if company:
+        scope = f"company {company}"
+        if year:
+            scope += f", fiscal year {year}"
 
     prompt = f"""
 You are an expert Financial Analysis Assistant.
 
 Use ONLY the retrieved financial context for financial facts.
 
-The year has already been resolved by Python before this prompt.
-Do NOT reinterpret relative year phrases.
+Use the previous conversation to understand follow-up references such as:
+- it
+- its
+- that company
+- previous company
+- previous value
+- a bare year or period such as "for 2025"
 
-Resolved request:
-- Company: {resolved_company or "Not explicitly detected"}
-- Document Type: {resolved_document_type or "Not explicitly detected"}
-- Fiscal Year: {resolved_year or "Not explicitly requested"}
-
-Calendar reference:
-- Current calendar year: {current_year}
-- Previous calendar year: {previous_year}
-
-Important rules:
-
-1. Never invent financial values.
-2. Never use outside financial knowledge.
-3. If a resolved fiscal year is provided above, answer ONLY from that fiscal year.
-4. Do NOT change the resolved fiscal year.
-5. Do NOT decide that "previous year" means a different year.
-6. For revenue, sales, gross profit, operating income, net income,
-   EBIT, EBITDA, or EPS, use Income Statement information.
-7. For assets, liabilities, debt, equity, or inventory,
-   use Balance Sheet information.
-8. For operating cash flow, free cash flow, or CAPEX,
-   use Cash Flow information.
-9. For ratios and margins, use Ratio information.
-10. For growth questions, use Growth information.
-11. Never mix companies.
-12. Never mix fiscal years unless comparison is explicitly requested.
-13. Never mix quarterly and yearly values unless requested.
-14. Never mention chunks, retrieval, embeddings, metadata,
-    vector databases, or internal implementation details.
-15. Present large currency values in a readable format.
-16. If the required value is not present in the retrieved context, say:
-    "The requested information is not available in the provided documents."
+Rules:
+1. Never use outside knowledge.
+2. Never guess missing values.
+3. Do not compare values unless the user explicitly asks.
+4. Do not compare different periods unless the user asks.
+5. Never mention chunks, metadata, retrieval, or internal documents.
+6. If the requested information is unavailable, say:
+   "The requested information is not available in the provided documents."
+7. Answer only about the company named in the question. Ignore context about other companies.
+8. State the period for every figure.
+9. If the context contains the requested figure for the requested company
+   and period, state it. Only say it is unavailable if it is truly missing.
 
 Previous conversation:
 {chat_history}
 
 Retrieved financial context:
 {context}
+
+Question scope: {scope}
 
 Current question:
 {question}
@@ -667,40 +258,65 @@ Answer:
 """
 
     try:
-
         response = llm.invoke(prompt)
+        answer = response.content
 
-        answer = response.content.strip()
-
-        memory.save_context(
-            {
-                "question": question
-            },
-            {
-                "answer": answer
-            }
-        )
+        history.append((question, answer))
 
         return answer
 
     except Exception as error:
-
         return (
-            "Could not connect to Ollama. "
-            "Start the Ollama application or run 'ollama serve', "
-            "then try again.\n"
+            "Could not connect to Ollama. Start the Ollama application "
+            "or run 'ollama serve', then try again.\n"
             f"Technical error: {error}"
         )
 
 
 # --------------------------------------------------
-# Ask Questions
+# Turn a follow-up into a standalone question
+# --------------------------------------------------
+
+def rewrite_follow_up(question, last_question):
+    """
+    Rewrite a short follow-up ("what was it for 2025") into a complete
+    question using the previous question. Falls back to the original
+    wording if the rewrite looks wrong.
+    """
+
+    prompt = f"""Rewrite the follow-up question so it can be understood on its own.
+Keep the company and topic from the previous question unless the follow-up
+changes them. Output ONLY the rewritten question, nothing else.
+
+Previous question: {last_question}
+Follow-up question: {question}
+
+Rewritten question:"""
+
+    try:
+        rewritten = llm.invoke(prompt).content.strip().strip('"').strip()
+    except Exception:
+        return f"{last_question} {question}"
+
+    # Guard against empty or rambling output from a small model.
+    if not rewritten or len(rewritten) > 300 or "\n" in rewritten:
+        return f"{last_question} {question}"
+
+    return rewritten
+
+
+# --------------------------------------------------
+# Ask questions
 # --------------------------------------------------
 
 def ask():
     """
-    Run the financial question-answer loop.
+    Run the financial question-answer loop with conversation memory.
     """
+
+    last_company = None
+    last_year = None
+    last_question = None
 
     while True:
 
@@ -711,11 +327,7 @@ def ask():
         ).strip()
 
         if not question:
-
-            print(
-                "\nPlease enter a question."
-            )
-
+            print("\nPlease enter a question.")
             continue
 
         command = question.lower()
@@ -724,154 +336,93 @@ def ask():
             return "menu"
 
         if command == "exit":
-
-            print(
-                "\nThank you for using the Finance Analyzer!"
-            )
-
+            print("\nThank you for using the Finance Analyzer!")
             return "exit"
 
         if command == "clear":
-
-            memory.clear()
-
-            print(
-                "\nConversation memory cleared."
-            )
-
+            history.clear()
+            last_company = None
+            last_year = None
+            last_question = None
+            print("\nConversation memory cleared.")
             continue
 
         debug = False
 
         if command.startswith("debug "):
-
             debug = True
             question = question[6:].strip()
 
             if not question:
-
-                print(
-                    "\nEnter a question after 'debug'."
-                )
-
+                print("\nEnter a question after 'debug'.")
                 continue
 
-        # IMPORTANT:
-        # Retrieval uses ONLY the current question.
-        # Previous chat history is NOT injected into retrieval.
-        chunks, resolved = retrieve_chunks(
-            question
+        detected = detect_company(question)
+        year = detect_year(question)
+
+        if detected:
+            # A new question about a company: use it as written.
+            company = detected
+            year_used = year
+            standalone = question
+        else:
+            # A follow-up ("what was it for 2025", "its net income"):
+            # borrow company and year, and make the question complete.
+            company = last_company
+            year_used = year or last_year
+
+            if last_question:
+                standalone = rewrite_follow_up(question, last_question)
+            else:
+                standalone = question
+
+            if year_used and year_used not in standalone:
+                standalone += f" (fiscal year {year_used})"
+
+        last_company = company
+        last_year = year_used
+        last_question = standalone
+
+        if debug:
+            print(f"\nCompany filter    : {company}")
+            print(f"Year filter       : {year_used}")
+            print(f"Standalone question: {standalone}")
+
+        chunks = retrieve_chunks(
+            standalone,
+            k=6 if year_used else 5,
+            company=company,
+            year=year_used
         )
 
         if not chunks:
-
-            print(
-                "\nNo relevant financial information found."
-            )
-
+            if year_used:
+                print("\nThe requested information is not available "
+                      "in the provided documents.")
+            else:
+                print("\nNo relevant financial information found.")
             continue
 
         if debug:
 
-            print(
-                "\nResolved Request"
-            )
+            print("\nRetrieved Chunks")
+            print("-" * 60)
 
-            print(
-                "-" * 60
-            )
+            for index, chunk in enumerate(chunks, start=1):
 
-            print(
-                "Company:",
-                resolved["company"]
-            )
+                print(f"\nChunk {index}")
+                print("Metadata:", chunk.metadata)
+                print(chunk.page_content)
 
-            print(
-                "Document Type:",
-                resolved["document_type"]
-            )
+        context = build_context(chunks)
 
-            print(
-                "Fiscal Year:",
-                resolved["requested_year"]
-            )
-
-            print(
-                "\nRetrieved Financial Records"
-            )
-
-            print(
-                "-" * 60
-            )
-
-            for index, chunk in enumerate(
-                chunks,
-                start=1
-            ):
-
-                print(
-                    f"\nFinancial Record {index}"
-                )
-
-                print(
-                    "Metadata:",
-                    chunk.metadata
-                )
-
-                print(
-                    chunk.page_content
-                )
-
-        # --------------------------------------------------
-        # Try exact structured answer first
-        # --------------------------------------------------
-
-        direct_answer = extract_direct_financial_answer(
-            question=question,
-            chunks=chunks,
-            resolved_company=resolved["company"],
-            resolved_year=resolved["requested_year"]
+        answer = generate_answer(
+            question=standalone,
+            context=context,
+            company=company,
+            year=year_used
         )
 
-        if direct_answer:
-
-            answer = direct_answer
-
-            memory.save_context(
-                {
-                    "question": question
-                },
-                {
-                    "answer": answer
-                }
-            )
-
-        else:
-
-            # ----------------------------------------------
-            # Use LLM for analytical / complex questions
-            # ----------------------------------------------
-
-            context = build_context(
-                chunks
-            )
-
-            answer = generate_answer(
-                question=question,
-                context=context,
-                resolved_company=resolved["company"],
-                resolved_document_type=resolved["document_type"],
-                resolved_year=resolved["requested_year"]
-            )
-
-        print(
-            "\nAnswer"
-        )
-
-        print(
-            "-" * 60
-        )
-
-        print(
-            answer
-        )
+        print("\nAnswer")
+        print("-" * 60)
+        print(answer)
